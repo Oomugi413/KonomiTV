@@ -36,6 +36,10 @@ from app.constants import (
 from app.utils.TSInformation import TerrestrialRegion
 
 
+# Windows の起動からユーザーのログオンまでに時間がかかる環境を考慮する
+_EDCB_STARTUP_RETRY_TIMEOUT_SECONDS = 30 * 60
+
+
 # クライアント設定を表す Pydantic モデル (クライアント設定同期用 API で利用)
 # デバイス間で同期するとかえって面倒なことになりそうな設定は除外されている
 # 詳細は client/src/services/Settings.ts と client/src/stores/SettingsStore.ts を参照
@@ -160,6 +164,7 @@ class _ServerSettingsGeneral(BaseModel):
         # EDCB バックエンドの接続確認
         if info.data.get('backend') == 'EDCB':
             # 循環参照を避けるために遅延インポート
+            from app import logging
             from app.utils.edcb.EDCBUtil import EDCBUtil
             # edcb_url を明示的に指定
             ## edcb_url を省略すると内部で再帰的に LoadConfig() が呼ばれてしまい RecursionError が発生する
@@ -172,16 +177,39 @@ class _ServerSettingsGeneral(BaseModel):
                     'EDCB の URL を間違えている可能性があります。'
                 )
             # 現在の EpgTimerSrv の動作ステータスを取得できるか試してみる
+            async def GetEDCBStatusForStartup() -> Literal['Normal', 'Recording', 'EPGGathering', 'Unknown']:
+                """
+                起動時の EDCB 接続確認を行い、必要に応じて応答が得られるまで一定時間待機する
+
+                Returns:
+                    Literal['Normal', 'Recording', 'EPGGathering', 'Unknown']: 取得した EpgTimerSrv の動作ステータス
+                """
+
+                status = await EDCBUtil.getEDCBStatus(edcb_url)
+                is_wait_for_edcb = type(info.context) is dict and info.context.get('wait_for_edcb') is True
+                if status != 'Unknown' or is_wait_for_edcb is False:
+                    return status
+
+                # Windows サービスでは、ログオン時に起動する EpgTimerSrv の応答を一定時間待つ
+                logging.warning(f'Waiting for EDCB ({edcb_url}). Retrying every 10 seconds for up to {_EDCB_STARTUP_RETRY_TIMEOUT_SECONDS} seconds.')
+                try:
+                    async with asyncio.timeout(_EDCB_STARTUP_RETRY_TIMEOUT_SECONDS):
+                        while status == 'Unknown':
+                            await asyncio.sleep(10)
+                            status = await EDCBUtil.getEDCBStatus(edcb_url)
+                except TimeoutError:
+                    logging.error(f'Timed out waiting for EDCB ({edcb_url}).')
+                return status
+
             ## RecursionError 回避のために edcb_url を明示的に指定
             ## ThreadPoolExecutor 上で実行し、自動リロードモード時に発生するイベントループ周りの謎エラーを回避する
             with concurrent.futures.ThreadPoolExecutor(1) as executor:
-                result = executor.submit(asyncio.run, EDCBUtil.getEDCBStatus(edcb_url)).result()
+                result = executor.submit(asyncio.run, GetEDCBStatusForStartup()).result()
             if result == 'Unknown':
                 raise ValueError(
                     f'EDCB ({edcb_url}) にアクセスできませんでした。\n'
                     'EDCB が起動していないか、URL を間違えている可能性があります。'
                 )
-            from app import logging
             logging.info(f'Backend: EDCB ({edcb_url}) Status: {result}')
         return edcb_url
 
@@ -354,9 +382,41 @@ class _ServerSettingsVideo(BaseModel):
     exclude_scan_paths: list[str] = []
     recorded_folders_polling_interval: Annotated[float, Field(ge=0.1, strict=True, allow_inf_nan=False)] = 5.0
 
+    @field_validator('recorded_folders', mode='before')
+    def validate_recorded_folders(cls, recorded_folders: Any, info: ValidationInfo) -> Any:
+        # バリデーションをスキップする場合はここで終了
+        if type(info.context) is dict and info.context.get('bypass_validation') is True:
+            return recorded_folders
+        # 録画フォルダに KonomiTV サーバーからアクセスできるかを検証する
+        ## config.yaml から読み込んだ値は list のサブクラス (ruamel.yaml の CommentedSeq) のため、isinstance() で判定する
+        ## フォルダが存在するかどうかの検証は、DirectoryPath の検証に任せる
+        if isinstance(recorded_folders, list) is True:
+            # 循環参照を避けるために遅延インポート
+            from app.utils import ValidateFolderAccessible
+            for folder in cast(list[Any], recorded_folders):
+                if type(folder) is str:
+                    ValidateFolderAccessible(folder, '録画フォルダ')
+        return recorded_folders
+
 class _ServerSettingsCapture(BaseModel):
     upload_folders: list[DirectoryPath] = []
     upload_folders_polling_interval: Annotated[float, Field(ge=0, strict=True, allow_inf_nan=False)] = 0.0
+
+    @field_validator('upload_folders', mode='before')
+    def validate_upload_folders(cls, upload_folders: Any, info: ValidationInfo) -> Any:
+        # バリデーションをスキップする場合はここで終了
+        if type(info.context) is dict and info.context.get('bypass_validation') is True:
+            return upload_folders
+        # キャプチャ画像の保存先フォルダに KonomiTV サーバーからアクセスできるかを検証する
+        ## config.yaml から読み込んだ値は list のサブクラス (ruamel.yaml の CommentedSeq) のため、isinstance() で判定する
+        ## フォルダが存在するかどうかの検証は、DirectoryPath の検証に任せる
+        if isinstance(upload_folders, list) is True:
+            # 循環参照を避けるために遅延インポート
+            from app.utils import ValidateFolderAccessible
+            for folder in cast(list[Any], upload_folders):
+                if type(folder) is str:
+                    ValidateFolderAccessible(folder, 'キャプチャ画像の保存先フォルダ')
+        return upload_folders
 
 class ServerSettings(BaseModel):
     general: _ServerSettingsGeneral = _ServerSettingsGeneral()
@@ -376,7 +436,7 @@ _CONFIG_YAML_PATH = BASE_DIR.parent / f'config{TEST_SUFFIX}.yaml'
 _DOCKER_PATH_PREFIX = '/host-rootfs'
 
 
-def LoadConfig(bypass_validation: bool = False) -> ServerSettings:
+def LoadConfig(bypass_validation: bool = False, *, wait_for_edcb: bool = False) -> ServerSettings:
     """
     config.yaml からサーバー設定データのロードとバリデーションを行い、グローバル変数に格納する
     基本 KonomiTV サーバー起動時に一度だけ呼び出されるが、自動リロードモードやマルチプロセス実行時にも呼び出される
@@ -384,6 +444,7 @@ def LoadConfig(bypass_validation: bool = False) -> ServerSettings:
 
     Args:
         bypass_validation (bool): バリデーションをスキップするかどうか
+        wait_for_edcb (bool): 起動時に EDCB が応答するまで一定時間待つかどうか
 
     Raises:
         SystemExit: 設定ファイルが配置されていなかったり、設定内容が不正な場合はサーバーを起動できないため、プロセスを終了する
@@ -475,7 +536,10 @@ def LoadConfig(bypass_validation: bool = False) -> ServerSettings:
     # サーバー設定のバリデーションを実行
     if bypass_validation is False:
         try:
-            _CONFIG = ServerSettings.model_validate(config_dict, context={'bypass_validation': False})
+            _CONFIG = ServerSettings.model_validate(config_dict, context={
+                'bypass_validation': False,
+                'wait_for_edcb': wait_for_edcb,
+            })
             logging.debug('Server settings loaded.')
         except ValidationError as error:
 
