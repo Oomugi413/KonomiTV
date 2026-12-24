@@ -35,15 +35,19 @@ from app.utils.TSInformation import TSInformation
 @dataclass(slots=True)
 class FileRecordingInfo:
     """
+    - first_detected_at: ファイルの追跡を開始した日時
     - last_modified: ファイルの最終更新日時
     - last_checked: ファイルの最終チェック日時
-    - file_size: ファイルのサイズ
+    - file_size: 変更イベントで前回確認したファイルサイズ
+    - completion_check_file_size: 変更イベントまたは定期的な完了確認で最後に確認したファイルサイズ
     - mtime_continuous_start_at: ファイルの最終更新日時が継続的に更新されている場合の継続更新の開始日時
     - is_retry_analysis_after_completion: 録画中の解析失敗後、録画完了時に一度だけ再解析を待機しているか
     """
+    first_detected_at: datetime
     last_modified: datetime
     last_checked: datetime
     file_size: int
+    completion_check_file_size: int
     mtime_continuous_start_at: datetime | None
     # 解析失敗後も完了確認に必要な追跡状態を保持し、processRecordedFile() は録画中の再解析を抑止する
     # __checkRecordingCompletion() が追跡状態を削除してから再解析を呼ぶことで、完了後の再試行は一度だけになる
@@ -123,6 +127,9 @@ class RecordedScanTask:
 
     # 録画中ファイルの最小データ長 (秒)
     MINIMUM_RECORDING_SECONDS: ClassVar[int] = 60
+
+    # サイズが増加する録画ファイルの初回検知からメタデータ解析までの待機時間 (秒)
+    INITIAL_ANALYSIS_DELAY_SECONDS: ClassVar[int] = 60
 
     # 継続更新を録画中と判断する最小時間 (秒)
     CONTINUOUS_UPDATE_THRESHOLD_SECONDS: ClassVar[int] = 60
@@ -765,18 +772,16 @@ class RecordedScanTask:
                         return
 
                 # 現在録画中とマークされているファイルの処理
-                is_recording = file_path in self._recording_files
-                if is_recording:
+                recording_info = self._recording_files.get(file_path)
+                if recording_info is not None:
                     # 録画中に解析が失敗したファイルは、変更イベントや一括スキャンがあっても録画中は再解析しない
                     # 更新日時とサイズの監視は継続し、完了確認が追跡状態を外してから一度だけ再解析する
-                    if self._recording_files[file_path].is_retry_analysis_after_completion is True:
+                    if recording_info.is_retry_analysis_after_completion is True:
                         return
                     # 既に DB に登録済みで録画中の場合は再解析しない
                     if (existing_recorded_video_summary is not None and
                         existing_recorded_video_summary.status == 'Recording'):
                         return
-                    # まだ DB に登録されていない＆ファイルサイズが前回から変化していない場合
-                    recording_info = self._recording_files[file_path]
                     # ファイル変更イベント経由では、__handleFileChange() が _recording_files を現在値に更新した後にこのメソッドを呼ぶ。
                     # その更新済み状態を「前回値」として扱うと、録画中にサイズが増えているファイルでも file_size == last_size になりやすい。
                     # そのため、呼び出し元が更新前スナップショットを渡した場合はそちらを比較対象にする。
@@ -806,6 +811,11 @@ class RecordedScanTask:
                         # 後続の処理でメタデータを解析し、解析に成功次第 DB に録画中として登録する
                         # 録画開始前にファイルアロケーションを行う録画予約ソフトでは、録画中も表面上ファイルサイズが変化しない問題への対処
                         pass
+                    elif file_size > last_size:
+                        # 録画開始直後はデータ不足で解析に失敗すると、録画完了まで再解析されなくなる
+                        # サイズが増えている間は初回検知から一定時間、追跡だけを続ける
+                        if (now - recording_info.first_detected_at).total_seconds() < self.INITIAL_ANALYSIS_DELAY_SECONDS:
+                            return
 
                 analyzer = MetadataAnalyzer(pathlib.Path(str(file_path)))  # anyio.Path -> pathlib.Path に変換
 
@@ -1030,14 +1040,16 @@ class RecordedScanTask:
                 # 録画中のファイルとして処理
                 ## 他ドライブからファイルコピー中のファイルも、実際の録画処理より高速に書き込まれるだけで随時書き込まれることに変わりはないので、
                 ## 録画中として判断されることがある（その場合、ファイルコピーが完了した段階で「録画完了」扱いとなる）
-                if is_recording or (now - file_modified_at).total_seconds() < self.RECORDING_COMPLETE_SECONDS:
+                if recording_info is not None or (now - file_modified_at).total_seconds() < self.RECORDING_COMPLETE_SECONDS:
                     # status を Recording に設定
                     recorded_program.recorded_video.status = 'Recording'
                     # 状態を更新
                     self._recording_files[file_path] = FileRecordingInfo(
+                        first_detected_at = recording_info.first_detected_at if recording_info is not None else now,
                         last_modified = file_modified_at,
                         last_checked = now,
                         file_size = file_size,
+                        completion_check_file_size = file_size,
                         mtime_continuous_start_at = file_modified_at,  # 初回は必ず mtime_continuous_start_at を設定
                     )
                     logging.debug(f'{file_path}: This file is recording or copying. (duration {recorded_program.recorded_video.duration:.1f}s >= {self.MINIMUM_RECORDING_SECONDS}s)')
@@ -1914,6 +1926,7 @@ class RecordedScanTask:
                 # 前回のチェックから UPDATE_THROTTLE_SECONDS 秒以上経過していない場合は前回のチェック日時を使う
                 recording_info.last_checked = last_checked if throttle_event else now
                 recording_info.file_size = file_size
+                recording_info.completion_check_file_size = file_size
                 recording_info.mtime_continuous_start_at = mtime_continuous_start_at
 
                 # メタデータ解析を実行
@@ -1929,9 +1942,11 @@ class RecordedScanTask:
                 # それ以外の場合、今後継続的に追記されていく（＝録画中）可能性もあるので、録画中マークをつけておく
                 if (now - last_modified).total_seconds() <= self.RECORDING_MAX_AGE_SECONDS:
                     self._recording_files[file_path] = FileRecordingInfo(
+                        first_detected_at = now,
                         last_modified = last_modified,
                         last_checked = now,
                         file_size = file_size,
+                        completion_check_file_size = file_size,
                         mtime_continuous_start_at = last_modified,  # 初回は必ず mtime_continuous_start_at を設定
                     )
                     logging.info(f'{file_path}: New recording or copying file detected.')
@@ -2081,7 +2096,7 @@ class RecordedScanTask:
     async def __checkRecordingCompletion(self) -> None:
         """
         録画 (またはファイルコピー) の完了状態を定期的にチェックする
-        - 30秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
+        - RECORDING_COMPLETE_SECONDS 秒間更新がなく、サイズが変わっていない場合に録画完了 (またはファイルコピー完了) と判断
         - 完了したファイルは再度メタデータを解析して DB に保存
         """
 
@@ -2098,17 +2113,14 @@ class RecordedScanTask:
                         current_modified = datetime.fromtimestamp(stat.st_mtime, tz=JST)
                         current_size = stat.st_size
 
-                        # 変更通知を取りこぼした場合も、完了確認で検出したサイズと更新日時を次回の比較に反映する
-                        ## 古いサイズのままではサイズ一致条件を永久に満たせず、録画完了として検知されなくなるため
-                        ## 変化を検出した回は完了扱いにせず、次回チェック時に同じサイズで更新が止まっていることを確認する
-                        if current_size != recording_info.file_size:
-                            recording_info.file_size = current_size
-                            recording_info.last_modified = current_modified
+                        # 最後の変更通知を取りこぼしても、次回の完了確認でサイズの安定を判定できるようにする
+                        ## 変更通知より先にここでサイズの増加を検出しても、イベント側の比較に使うサイズと更新日時は上書きしない
+                        if current_size != recording_info.completion_check_file_size:
+                            recording_info.completion_check_file_size = current_size
                             continue
 
                         # RECORDING_COMPLETE_SECONDS 秒以上更新がなく、かつファイルサイズが変化していない場合は録画完了と判断
-                        if ((now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS and
-                            current_size == recording_info.file_size):
+                        if (now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS:
                             completed_files.append(file_path)
                     except FileNotFoundError:
                         # ファイルが削除された場合は記録から削除

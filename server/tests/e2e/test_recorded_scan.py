@@ -163,6 +163,92 @@ async def test_manual_batch_scan__can_run_again_after_startup_scan(client: httpx
 # -------------------------------------------------------------------------------------
 
 
+async def test_recording__growing_file_is_registered_after_initial_delay(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    録画開始直後に解析できないほど少量のデータが書き込まれても、
+    初回検知から待機時間が経過した後の追記で録画中として登録される
+    """
+
+    monkeypatch.setattr(RecordedScanTask, 'INITIAL_ANALYSIS_DELAY_SECONDS', 3)
+    await WaitForStartupScan(client)
+    content = (FIXTURES_DIR / 'recorded' / 'terrestrial-tsreplace-h264.ts').read_bytes()
+    recorded_path = recorded_folder / 'growing.ts'
+
+    # 空ファイルの作成と最初の追記を別々の監視イベントとして検知させる
+    async with await anyio.Path(recorded_path).open('wb') as file:
+        await asyncio.sleep(0.5)
+        await file.write(content[:188 * 100])
+        await file.flush()
+        await asyncio.sleep(0.5)
+
+        # 解析可能な量に達しても、待機中は登録されない
+        offset = len(content) * 8 // 10
+        await file.write(content[188 * 100:offset])
+        await file.flush()
+        await asyncio.sleep(1)
+        assert await GetRecordedProgramByPath(client, recorded_path) is None
+
+        # 待機時間は最後の追記からではなく、空ファイルの検知から数える
+        await asyncio.sleep(1.5)
+        await file.write(content[offset:])
+        await file.flush()
+
+    program = await WaitUntil(lambda: GetRecordedProgramByPath(client, recorded_path))
+    assert program['recorded_video']['status'] == 'Recording'
+    await anyio.Path(recorded_path).unlink()
+    await WaitUntil(lambda: IsRecordedProgramGone(client, recorded_path))
+
+
+async def test_recording__completion_check_preserves_growth_for_delayed_notification(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    定期的な完了確認が先にサイズの増加を検出しても、遅れて届いた変更通知で録画中として登録される
+    最後の追記の変更通知を取りこぼしても、同じ録画が録画済みに切り替わる
+    """
+
+    monkeypatch.setattr(RecordedScanTask, 'INITIAL_ANALYSIS_DELAY_SECONDS', 2)
+    await WaitForStartupScan(client)
+    content = (FIXTURES_DIR / 'recorded' / 'terrestrial-tsreplace-h264.ts').read_bytes()
+    recorded_path = recorded_folder / 'delayed.ts'
+    watched = anyio.Path(recorded_path)
+    # Linux では監視フォルダ外のハードリンクから追記すると、監視フォルダに変更通知を送らずにサイズを変えられる
+    outside = anyio.Path(recorded_folder.parent / 'delayed.ts')
+    await outside.touch()
+    await watched.hardlink_to(outside)
+    await asyncio.sleep(0.5)
+    await watched.write_bytes(content[:188 * 100])
+    await asyncio.sleep(0.5)
+
+    # 5秒ごとの完了確認を1回以上通してから、監視側のパスに変更通知を発生させる
+    offset = len(content) * 8 // 10
+    async with await outside.open('ab') as file:
+        await file.write(content[188 * 100:offset])
+    await asyncio.sleep(6)
+    await watched.touch()
+    program = await WaitUntil(lambda: GetRecordedProgramByPath(client, recorded_path))
+    assert program['recorded_video']['status'] == 'Recording'
+
+    monkeypatch.setattr(RecordedScanTask, 'RECORDING_COMPLETE_SECONDS', 2)
+    async with await outside.open('ab') as file:
+        await file.write(content[offset:])
+
+    async def IsCompleted() -> bool:
+        updated = await GetRecordedProgramByPath(client, recorded_path)
+        return (updated is not None and updated['id'] == program['id'] and
+                updated['recorded_video']['status'] == 'Recorded' and updated['recorded_video']['file_size'] == len(content))
+    await WaitUntil(IsCompleted)
+    await watched.unlink()
+    await outside.unlink()
+    await WaitUntil(lambda: IsRecordedProgramGone(client, recorded_path))
+
+
 async def test_manual_batch_scan__recording_is_registered_analyzed_and_hidden_when_missing(client: httpx.AsyncClient, recorded_folder: Path) -> None:
     """
     録画フォルダに置いた録画が監視で見つかって録画番組として登録され、サムネイルが作られ、
